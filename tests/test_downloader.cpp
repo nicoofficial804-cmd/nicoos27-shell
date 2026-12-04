@@ -105,6 +105,39 @@ private slots:
         QVERIFY(!QFile::exists(destination + QStringLiteral(".part")));
     }
 
+    void cancellationFinalizesDownload()
+    {
+        FakeHttpServer server;
+        QVERIFY(server.listen());
+        server.setResponse(QStringLiteral("/archive"), {200, QByteArray(4096, 'z'), {}});
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString destination = dir.filePath(QStringLiteral("archive.tar.zst"));
+
+        UpdateDownloader downloader(new QNetworkAccessManager(this));
+        Result result;
+        connect(&downloader, &UpdateDownloader::finished, &downloader,
+                [&result](bool ok, const QString& path, UpdateDownloader::Error error,
+                          const QString& detail) {
+                    result.called = true;
+                    result.ok = ok;
+                    result.path = path;
+                    result.error = error;
+                    result.detail = detail;
+                });
+
+        downloader.fetch(server.url(QStringLiteral("/archive")), destination, QString());
+        downloader.abort();
+
+        QTRY_VERIFY_WITH_TIMEOUT(result.called, 10000);
+        QVERIFY(!result.ok);
+        QCOMPARE(result.error, UpdateDownloader::Error::Cancelled);
+        QVERIFY(!downloader.busy());
+        QVERIFY(!QFile::exists(destination));
+        QVERIFY(!QFile::exists(destination + QStringLiteral(".part")));
+    }
+
     void networkFailure()
     {
         FakeHttpServer server;

@@ -122,6 +122,10 @@ void UpdateInstaller::start(const QStringList& arguments, const QString& phase)
     connect(m_process, &QProcess::finished, this, &UpdateInstaller::handleFinished);
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart) return;
+        if (m_process) {
+            m_process->deleteLater();
+            m_process = nullptr;
+        }
         emitFinished(false, Error::HelperMissing,
                      QStringLiteral("cannot start update helper"), false);
     });
@@ -163,8 +167,10 @@ void UpdateInstaller::handleFinished(int exitCode, QProcess::ExitStatus status)
     if (!m_process) return;
 
     QProcess* process = m_process;
-    m_process = nullptr;
+    // Legge l'output rimasto (compreso "rolled-back") prima di azzerare il
+    // puntatore usato da consumeOutput().
     consumeOutput();
+    m_process = nullptr;
     process->deleteLater();
 
     if (m_cancelled) {

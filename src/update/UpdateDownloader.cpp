@@ -69,12 +69,20 @@ void UpdateDownloader::fetch(const QUrl& url, const QString& destination,
 
 void UpdateDownloader::abort()
 {
-    if (!m_reply) return;
+    if (!m_running) return;
     m_cancelled = true;
-    QNetworkReply* reply = m_reply;
-    m_reply = nullptr;
-    reply->abort();
-    reply->deleteLater();
+
+    if (m_reply) {
+        // Azzera il puntatore prima di abort(): il finished sincrono emesso da
+        // Qt troverebbe m_reply nullo e uscirebbe senza finalizzare.
+        QNetworkReply* reply = m_reply;
+        m_reply = nullptr;
+        reply->abort();
+        reply->deleteLater();
+    }
+
+    cleanup();
+    emit finished(false, QString(), Error::Cancelled, QString());
 }
 
 void UpdateDownloader::cleanup()
