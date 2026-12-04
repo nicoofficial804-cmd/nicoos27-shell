@@ -1,0 +1,156 @@
+name: Release
+
+# Pubblica una release della shell quando viene pushato un tag `v*`.
+#
+# Metadati di un aggiornamento obbligatorio (viaggiano con il tag, non con lo
+# stato del repository):
+#   git tag -a v1.4.0 -m "..." -m "NICOOS-MANDATORY: true" \
+#       -m "NICOOS-MIN-SUPPORTED: 1.2.0"
+#
+# Firma (facoltativa ma raccomandata):
+#   secret   NICOOS_SHELL_GPG_PRIVATE_KEY
+#   secret   NICOOS_SHELL_GPG_PASSPHRASE (se la chiave ne ha una)
+#   variable NICOOS_SHELL_GPG_KEY         (fingerprint)
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Shell assets
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          pacman -Sy --noconfirm --needed archlinux-keyring
+          pacman -Su --noconfirm --needed
+          pacman -S --noconfirm --needed \
+              base-devel git cmake ninja pkgconf \
+              qt6-base qt6-declarative qt6-svg layer-shell-qt \
+              jq zstd gnupg shellcheck python
+
+      - name: Tag must match project version
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^project(nicoos27-shell VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version" || { echo "versione CMake non trovata"; exit 1; }
+          test "v$version" = "${GITHUB_REF_NAME}" \
+              || { echo "tag ${GITHUB_REF_NAME} diverso da v$version"; exit 1; }
+          echo "NICOOS_SHELL_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Check scripts and translations
+        run: |
+          set -euo pipefail
+          bash -n packaging/nicoos-shell-update-helper
+          bash -n tools/make-release-assets.sh
+          shellcheck -S error -x packaging/nicoos-shell-update-helper tools/make-release-assets.sh
+          python3 tools/check-i18n.py
+
+      - name: Configure, build and test
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DNICOOS_BUILD_TESTS=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Install staging tree
+        run: |
+          set -euo pipefail
+          DESTDIR="$PWD/out/root" cmake --install build --prefix /usr
+          test -x out/root/usr/bin/nicoos-shell
+          test -f out/root/usr/share/nicoos-shell/version
+
+      - name: Import signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.NICOOS_SHELL_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z ${GPG_PRIVATE_KEY:-} ]]; then
+              echo "nessuna chiave di firma configurata: release non firmata"
+              exit 0
+          fi
+          install -d -m 700 "$RUNNER_TEMP/gnupg"
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+
+      - name: Build release assets
+        env:
+          NICOOS_SHELL_GPG_KEY: ${{ vars.NICOOS_SHELL_GPG_KEY }}
+          NICOOS_SHELL_GPG_PASSPHRASE: ${{ secrets.NICOOS_SHELL_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          args=(--version "$NICOOS_SHELL_VERSION" --stage out/root --dest out)
+          if [[ -n ${NICOOS_SHELL_GPG_KEY:-} ]]; then
+              args+=(--sign-key "$NICOOS_SHELL_GPG_KEY")
+          fi
+
+          annotation=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
+          if grep -qiE '^NICOOS-MANDATORY:[[:space:]]*true' <<<"$annotation"; then
+              args+=(--mandatory)
+          fi
+          min=$(sed -n 's/^NICOOS-MIN-SUPPORTED:[[:space:]]*//p' <<<"$annotation" | head -n1)
+          if [[ -n $min ]]; then
+              args+=(--min-supported "$min")
+          fi
+
+          tools/make-release-assets.sh "${args[@]}"
+
+          awk -v version="$NICOOS_SHELL_VERSION" '
+              $0 ~ "^##[[:space:]]+" version "([[:space:]]|$)" { inside = 1; next }
+              inside && /^##[[:space:]]/ { exit }
+              inside { print }
+          ' CHANGELOG.md > out/release-notes.md
+
+          {
+              echo
+              echo "### Assets"
+              echo
+              echo "- \`nicoos-shell-${NICOOS_SHELL_VERSION}-x86_64.tar.zst\`"
+              echo "- SHA-256 and \`manifest.json\` (verified by the shell updater)"
+              echo
+              echo "Installed version file: \`/usr/share/nicoos-shell/version\`."
+          } >> out/release-notes.md
+
+          cat out/manifest.json
+          sha256sum out/*.tar.zst
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nicoos-shell-${{ github.ref_name }}
+          path: |
+            out/*.tar.zst
+            out/*.tar.zst.sha256
+            out/*.tar.zst.sig
+            out/manifest.json
+            out/release-notes.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: NicoOS Shell ${{ github.ref_name }}
+          body_path: out/release-notes.md
+          files: |
+            out/*.tar.zst
+            out/*.tar.zst.sha256
+            out/*.tar.zst.sig
+            out/manifest.json
+          fail_on_unmatched_files: false

@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+#
+# nicoos-shell-update-helper — installazione e rollback privilegiati della
+# shell di NicoOS 27 Extreme.
+#
+# Non viene mai eseguito direttamente dall'utente: la shell lo lancia tramite
+# pkexec dopo aver scaricato e verificato l'archivio. L'helper ricontrolla il
+# checksum, crea un backup completo della shell installata e solo allora
+# sostituisce i file. Ogni errore ripristina il backup (trap ERR).
+#
+# Uso:
+#   nicoos-shell-update-helper install --root / \
+#       --archive /tmp/nicoos-shell-1.3.0-x86_64.tar.zst \
+#       --version 1.3.0 --sha256 <64 cifre esadecimali>
+#   nicoos-shell-update-helper rollback --root /
+#
+# Con --root <dir> lavora su un albero di installazione alternativo (test e
+# impacchettamento), senza toccare il sistema.
+#
+# Uscita: 0 successo, 2 uso errato, 1 errore. Su errore durante la
+# sostituzione stampa "rolled-back" se il backup è stato ripristinato.
+set -Eeuo pipefail
+
+readonly PROG=${0##*/}
+
+# Percorsi posseduti dalla shell: sono gli unici che questo helper tocca.
+readonly PATHS=(
+    "usr/bin/nicoos-shell"
+    "usr/share/nicoos-shell"
+    "usr/share/applications/nicoos-shell.desktop"
+    "usr/lib/nicoos-shell"
+)
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+uso: nicoos-shell-update-helper install --root DIR --archive FILE --version X.Y.Z [--sha256 HEX]
+     nicoos-shell-update-helper rollback --root DIR
+EOF
+}
+
+phase() { printf 'PHASE %s\n' "$1"; }
+
+ACTION=""
+ROOT="/"
+ARCHIVE=""
+VERSION=""
+SHA256=""
+
+while (( $# )); do
+    case $1 in
+        install|rollback)
+            [[ -z $ACTION ]] || { usage >&2; exit 2; }
+            ACTION=$1
+            shift
+            ;;
+        --root)
+            (( $# >= 2 )) || { usage >&2; exit 2; }
+            ROOT=$2
+            shift 2
+            ;;
+        --archive)
+            (( $# >= 2 )) || { usage >&2; exit 2; }
+            ARCHIVE=$2
+            shift 2
+            ;;
+        --version)
+            (( $# >= 2 )) || { usage >&2; exit 2; }
+            VERSION=$2
+            shift 2
+            ;;
+        --sha256)
+            (( $# >= 2 )) || { usage >&2; exit 2; }
+            SHA256=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'opzione sconosciuta: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+[[ -n $ACTION ]] || { usage >&2; exit 2; }
+[[ -d $ROOT ]] || die "root directory non trovata: $ROOT"
+ROOT=$(readlink -f -- "$ROOT")
+BACKUP_ROOT="$ROOT/var/lib/nicoos-shell/backups"
+
+# ---------------------------------------------------------------------------
+# Rollback: rimette esattamente i percorsi salvati. Se un percorso non esisteva
+# prima dell'aggiornamento (prima installazione) viene rimosso.
+# ---------------------------------------------------------------------------
+restore_backup() {
+    local backup=$1
+    local rel
+    for rel in "${PATHS[@]}"; do
+        rm -rf -- "$ROOT/$rel"
+        if [[ -e $backup/$rel || -L $backup/$rel ]]; then
+            mkdir -p -- "$ROOT/$(dirname -- "$rel")"
+            cp -a -- "$backup/$rel" "$ROOT/$rel"
+        fi
+    done
+    rm -f -- "$BACKUP_ROOT/latest" "$ROOT/var/lib/nicoos-shell/update-info"
+}
+
+if [[ $ACTION == rollback ]]; then
+    [[ -L $BACKUP_ROOT/latest || -e $BACKUP_ROOT/latest ]] \
+        || die "nessun backup da ripristinare in $BACKUP_ROOT"
+    backup=$(readlink -f -- "$BACKUP_ROOT/latest")
+    [[ -d $backup ]] || die "backup non valido: $BACKUP_ROOT/latest"
+    phase rolling-back
+    restore_backup "$backup"
+    phase done
+    printf 'ripristinata la versione precedente da %s\n' "$backup"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Installazione
+# ---------------------------------------------------------------------------
+[[ -f $ARCHIVE ]] || die "archivio non trovato: $ARCHIVE"
+[[ -n $VERSION ]] || die "versione mancante"
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] \
+    || die "versione non semantica: $VERSION"
+
+phase verifying
+if [[ -n $SHA256 ]]; then
+    [[ $SHA256 =~ ^[0-9a-fA-F]{64}$ ]] || die "checksum non valido"
+    actual=$(sha256sum -- "$ARCHIVE" | awk '{ print $1 }')
+    [[ ${actual,,} == ${SHA256,,} ]] \
+        || die "checksum dell'archivio non corrisponde: atteso $SHA256, ottenuto $actual"
+fi
+
+TMP=$(mktemp -d "$ROOT/var/tmp/nicoos-shell-update.XXXXXX" 2>/dev/null \
+      || mktemp -d "${TMPDIR:-/tmp}/nicoos-shell-update.XXXXXX")
+cleanup() { rm -rf -- "$TMP"; }
+trap cleanup EXIT
+
+phase extracting
+tar --zstd -xf "$ARCHIVE" -C "$TMP"
+
+# L'archivio deve contenere un albero completo e dichiarare la stessa versione:
+# un pacchetto scambiato o costruito male non deve arrivare al backup.
+[[ -x $TMP/usr/bin/nicoos-shell ]] || die "l'archivio non contiene usr/bin/nicoos-shell"
+[[ -f $TMP/usr/lib/nicoos-shell/nicoos-shell-update-helper ]] \
+    || die "l'archivio non contiene l'helper di aggiornamento"
+[[ -f $TMP/usr/share/nicoos-shell/version ]] \
+    || die "l'archivio non contiene /usr/share/nicoos-shell/version"
+archive_version=$(tr -d '[:space:]' < "$TMP/usr/share/nicoos-shell/version")
+[[ $archive_version == "$VERSION" ]] \
+    || die "versione nell'archivio ($archive_version) diversa da quella attesa ($VERSION)"
+
+old_version="sconosciuta"
+if [[ -f $ROOT/usr/share/nicoos-shell/version ]]; then
+    old_version=$(tr -d '[:space:]' < "$ROOT/usr/share/nicoos-shell/version")
+fi
+
+timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+backup="$BACKUP_ROOT/$timestamp-$old_version"
+mkdir -p -- "$backup"
+
+phase backing-up
+for rel in "${PATHS[@]}"; do
+    if [[ -e $ROOT/$rel || -L $ROOT/$rel ]]; then
+        mkdir -p -- "$backup/$(dirname -- "$rel")"
+        cp -a -- "$ROOT/$rel" "$backup/$rel"
+    fi
+done
+ln -sfn -- "${backup##*/}" "$BACKUP_ROOT/latest"
+
+# Da qui in poi ogni errore ripristina il backup.
+on_error() {
+    local status=$?
+    trap - ERR
+    set +e
+    printf 'error: installazione interrotta (riga %s)\n' "$1" >&2
+    phase rolling-back
+    if restore_backup "$backup"; then
+        printf 'rolled-back\n' >&2
+    else
+        printf 'error: ripristino del backup non riuscito\n' >&2
+    fi
+    rm -rf -- "$TMP"
+    exit "$status"
+}
+trap 'on_error $LINENO' ERR
+
+# Sostituzione di un file in modo atomico: si scrive accanto alla destinazione
+# e si rinomina, così non esiste un istante in cui il file è a metà.
+replace_file() {
+    local src=$1 dst=$2 mode=$3
+    local dir staging
+    dir=$(dirname -- "$dst")
+    mkdir -p -- "$dir"
+    staging="$dst.nicoos-new.$$"
+    rm -f -- "$staging"
+    install -Dm"$mode" -- "$src" "$staging"
+    mv -f -- "$staging" "$dst"
+}
+
+# Sostituzione di una directory: copia accanto, poi due rename. La vecchia
+# directory resta intatta finché la nuova non è completa.
+replace_dir() {
+    local src=$1 dst=$2
+    local dir staging old
+    dir=$(dirname -- "$dst")
+    mkdir -p -- "$dir"
+    staging="$dst.nicoos-new.$$"
+    old="$dst.nicoos-old.$$"
+    rm -rf -- "$staging" "$old"
+    cp -a -- "$src" "$staging"
+    if [[ -e $dst ]]; then mv -- "$dst" "$old"; fi
+    mv -- "$staging" "$dst"
+    rm -rf -- "$old"
+}
+
+phase installing
+replace_file "$TMP/usr/bin/nicoos-shell" "$ROOT/usr/bin/nicoos-shell" 755
+replace_file "$TMP/usr/share/applications/nicoos-shell.desktop" \
+             "$ROOT/usr/share/applications/nicoos-shell.desktop" 644
+replace_dir "$TMP/usr/share/nicoos-shell" "$ROOT/usr/share/nicoos-shell"
+replace_dir "$TMP/usr/lib/nicoos-shell" "$ROOT/usr/lib/nicoos-shell"
+
+mkdir -p -- "$ROOT/var/lib/nicoos-shell"
+cat > "$ROOT/var/lib/nicoos-shell/update-info" <<EOF
+version=$VERSION
+previous=$old_version
+backup=$backup
+installed_at=$timestamp
+installed_by=nicoos-shell
+EOF
+
+phase done
+printf 'installata nicoos-shell %s (backup: %s)\n' "$VERSION" "$backup"

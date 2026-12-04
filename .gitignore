@@ -1,0 +1,21 @@
+# Build directories (CMake and local presets)
+/build*/
+/out/
+
+# Release artifacts produced locally
+*.tar.zst
+*.tar.zst.sha256
+*.tar.zst.sig
+manifest.json
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+compile_commands.json
+.cache/
+
+# Test output
+Testing/
+*.log
