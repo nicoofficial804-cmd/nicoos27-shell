@@ -17,6 +17,11 @@ set -Eeuo pipefail
 REPO=${NICOOS_SHELL_REPO:-nicoofficial804-cmd/nicoos27-shell}
 BRANCH=${NICOOS_SHELL_BRANCH:-main}
 
+# Lo script può essere invocato da qualunque directory: git deve lavorare sul
+# repository della shell, non su quello della distribuzione che lo contiene.
+PROJ=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$PROJ"
+
 die() { printf 'ERRORE: %s\n' "$*" >&2; exit 1; }
 
 command -v gh >/dev/null 2>&1 || die "gh (GitHub CLI) non è installato"
